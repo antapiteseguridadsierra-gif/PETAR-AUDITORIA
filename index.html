@@ -38,6 +38,7 @@ body{
 .net i{width:8px;height:8px;border-radius:50%;background:var(--ok);box-shadow:0 0 8px var(--ok)}
 .net.off{border-color:var(--yellow);color:var(--yellow)}.net.off i{background:var(--yellow);box-shadow:0 0 8px var(--yellow)}
 .net.pend{border-color:var(--yellow);color:var(--yellow)}
+.net.err{border-color:var(--err);color:var(--err)}.net.err i{background:var(--err);box-shadow:0 0 8px var(--err)}
 .net button{background:var(--yellow);color:#1a1400;border:0;border-radius:999px;padding:2px 9px;font-weight:700;font-size:11px;cursor:pointer;font-family:inherit}
 /* header */
 .hero{border-radius:22px;overflow:hidden;margin-top:6px;border:1px solid var(--line);
@@ -177,7 +178,7 @@ select{appearance:none;background-image:linear-gradient(45deg,transparent 50%,va
 </head>
 <body>
 <div class="wrap">
-  <div class="progress"><div class="bar"><i id="bar"></i></div><div class="bar-txt"><span class="net on" id="net"><i></i><span class="t">En línea</span><button type="button" onclick="enviarCola(true)">Enviar ahora</button></span><span id="barTxt">0 de 11 completadas</span></div></div>
+  <div class="progress"><div class="bar"><i id="bar"></i></div><div class="bar-txt"><span class="net on" id="net" onclick="if(event.target.tagName!=='BUTTON')probarConexion()" style="cursor:pointer"><i></i><span class="t">En línea</span><button type="button" onclick="enviarCola(true)">Enviar ahora</button></span><span id="barTxt">0 de 11 completadas</span></div></div>
 
   <header class="hero">
     <div class="hero-top">
@@ -290,7 +291,7 @@ select{appearance:none;background-image:linear-gradient(45deg,transparent 50%,va
     <button class="submit" id="btnNew" style="max-width:340px">Registrar otro PETAR</button>
   </div>
 
-  <div class="foot">Sierra Antapite · Seguridad y Salud Ocupacional</div>
+  <div class="foot">Sierra Antapite · Seguridad y Salud Ocupacional · <b style="color:var(--yellow)">Versión 5</b></div>
 </div>
 
 <div class="overlay" id="overlay"><div class="spin"></div></div>
@@ -305,11 +306,15 @@ select{appearance:none;background-image:linear-gradient(45deg,transparent 50%,va
    Mientras esté vacío, el formulario funciona en modo prueba (no envía).
    ===================================================================== */
 const CONFIG = {
-  SCRIPT_URL: "https://script.google.com/macros/s/AKfycbz1UDsYMxsMhz_9sjzvc5Y32bHGU9E-HKEc8-R362svYglxtLVsZ6s2aAtV0xRKLvoMDw/exec",
+  SCRIPT_URL: "https://script.google.com/macros/s/AKfycbwYcjNBD69KZq34BwFLd06J6USDOzqYwAF0o2I1vTKpT44QDOYv_H1QUaxME39iRE5qMg/exec",
   CORREO_APROBACION: "seguridad_antapite@sierrasungroup.com", // recibe las solicitudes de nuevas empresas/actividades/supervisores
   MAX_FILES: 3,
   MAX_MB: 8
 };
+
+CONFIG.SCRIPT_URL = (CONFIG.SCRIPT_URL||"").trim();
+if(CONFIG.SCRIPT_URL && !/^https:\/\/script\.google\.com\/macros\/s\/[^/]+\/exec$/.test(CONFIG.SCRIPT_URL) && !/localhost/.test(CONFIG.SCRIPT_URL))
+  setTimeout(()=>toast("⚠ SCRIPT_URL mal copiada. Debe ser: https://script.google.com/macros/s/…/exec (no /dev ni el link del editor)",true),800);
 
 /* ===== LISTAS (edita aquí para agregar o quitar opciones de forma permanente) ===== */
 const AREAS = ["Almacén","Exploraciones","Geología","Infraestructura","Mantenimiento","Medio Ambiente","Mina",
@@ -491,8 +496,29 @@ async function api(body){
     if(body.accion==="agregar") return {ok:true,valor:body.valor};
     return {ok:true};
   }
-  const r = await fetch(CONFIG.SCRIPT_URL,{method:"POST",headers:{"Content-Type":"text/plain;charset=utf-8"},body:JSON.stringify(body)});
-  return r.json();
+  body.uid = body.uid || nuevoUid();
+  const cuerpo = JSON.stringify(body);
+  try{
+    // envío normal: POST simple (text/plain, sin preflight) y se lee la respuesta
+    const r = await fetch(CONFIG.SCRIPT_URL,{method:"POST",body:cuerpo,redirect:"follow"});
+    const txt = await r.text();
+    try{ return JSON.parse(txt); }catch(e){ throw new Error("Google respondió una página en vez de datos: "+txt.replace(/<[^>]+>/g," ").replace(/\s+/g," ").slice(0,140)); }
+  }catch(err){
+    if(!(err instanceof TypeError) || !navigator.onLine) throw err;
+    // RESPALDO: algunos navegadores/redes bloquean leer la respuesta de Google (CORS).
+    // Se envía igual en modo "no-cors" y luego se confirma con ?accion=estado&uid=… que sí llegó.
+    console.warn("Envío normal bloqueado, usando respaldo no-cors",err);
+    await fetch(CONFIG.SCRIPT_URL,{method:"POST",mode:"no-cors",body:cuerpo,redirect:"follow"});
+    for(const espera of [1500,3000,6000]){
+      await new Promise(r=>setTimeout(r,espera));
+      try{
+        const c = await fetch(CONFIG.SCRIPT_URL+"?accion=estado&uid="+encodeURIComponent(body.uid)+"&t="+Date.now(),{cache:"no-store"});
+        const j = await c.json();
+        if(j.recibido) return {ok:true,valor:body.valor,respaldo:true};
+      }catch(e){ /* no se pudo confirmar: se vuelve a intentar */ }
+    }
+    throw new TypeError("No se pudo confirmar el envío");
+  }
 }
 function guardarCache(){ try{ const c={}; combos.forEach(k=>c[k.tipo]=k.extras.map(o=>({v:o.v,estado:o.estado}))); localStorage.setItem("petar_listas_cache",JSON.stringify(c)); }catch(e){} }
 async function cargarListas(){
@@ -502,8 +528,10 @@ async function cargarListas(){
   if(!CONFIG.SCRIPT_URL) return;
   try{
     const r = await fetch(CONFIG.SCRIPT_URL+"?accion=listas"); const j = await r.json();
-    if(j.ok){ combos.forEach(k=>k.setRemote(j.listas[k.tipo])); guardarCache(); }
-  }catch(e){ console.warn("No se pudo leer la lista compartida; se usa la guardada.",e); }
+    if(j.ok){ combos.forEach(k=>k.setRemote(j.listas[k.tipo])); guardarCache(); servidor="ok"; }
+    else servidor="error";
+  }catch(e){ console.warn("No se pudo leer la lista compartida; se usa la guardada.",e); if(navigator.onLine){ servidor="error"; const d=await diagnosticar(); servidorDetalle=d.txt; if(d.tipo==="ok")servidor="ok"; if(d.tipo==="red"||d.tipo==="offline")servidor=""; } }
+  pintarCola();
 }
 
 /* ===== MODO SIN SEÑAL: cola de envíos guardada en el teléfono (IndexedDB) =====
@@ -530,7 +558,7 @@ async function encolar(body){
   await Cola.add({uid:body.uid,creado:Date.now(),intentos:0,body});
   await pintarCola();
 }
-let enviando=false;
+let enviando=false, servidor="";   // servidor: "" sin probar · "ok" · "error" (hay internet pero Google no responde)
 async function enviarCola(manual){
   if(enviando||!CONFIG.SCRIPT_URL) return;
   if(!navigator.onLine){ if(manual) toast("Sigues sin señal. Se enviará solo cuando vuelva.",true); return; }
@@ -540,18 +568,42 @@ async function enviarCola(manual){
     for(const it of await Cola.all()){
       try{
         const r = await api(it.body);
+        servidor="ok";
         if(r.ok || r.existe || r.duplicado){ await Cola.del(it.uid); enviados++; }
         else { it.intentos++; if(it.intentos>=5){await Cola.del(it.uid);toast("Un registro fue rechazado por el servidor: "+(r.error||""),true)} else await Cola.add(it); }
-      }catch(err){ break; } // sin red: se reintenta luego
+      }catch(err){ if(navigator.onLine) servidor="error"; break; } // sin red: se reintenta luego
     }
   }finally{ enviando=false; await pintarCola(); }
   if(enviados){ toast(`✓ ${enviados} registro(s) pendiente(s) enviado(s) a la nube`); cargarListas(); }
 }
+/* Diagnóstico: distingue "sin internet" de "Google rechaza la conexión" */
+let servidorDetalle="";
+async function diagnosticar(){
+  if(!navigator.onLine) return {tipo:"offline",txt:"El equipo no tiene internet."};
+  try{
+    const r = await fetch(CONFIG.SCRIPT_URL+"?accion=ping&t="+Date.now(),{cache:"no-store"});
+    const txt = await r.text();
+    try{ const j=JSON.parse(txt); if(j.ok) return {tipo:"ok",txt:"Conexión con Google correcta."}; return {tipo:"error",txt:"Google respondió con error: "+(j.error||txt.slice(0,120))}; }
+    catch(e){ return {tipo:"error",txt:"Google no devolvió datos (respondió una página). Casi siempre es acceso distinto de 'Cualquier usuario' o falta 'Nueva versión'."}; }
+  }catch(e){
+    // ¿hay salida a internet? (petición opaca, no necesita permisos)
+    try{ await fetch("https://www.google.com/generate_204",{mode:"no-cors",cache:"no-store"}); }
+    catch(e2){ return {tipo:"red",txt:"No hay salida a internet o la red bloquea Google."}; }
+    return {tipo:"acceso",txt:"Hay internet, pero Google bloqueó la conexión con el Apps Script. Revisa: URL termina en /exec, acceso 'Cualquier usuario' (no 'con cuenta de Google') y que hiciste 'Nueva versión'. Prueba la URL en una ventana de incógnito."};
+  }
+}
+async function probarConexion(){
+  if(!CONFIG.SCRIPT_URL){toast("Modo prueba: falta pegar SCRIPT_URL en index.html",true);return}
+  const d=await diagnosticar(); servidor = d.tipo==="ok"?"ok":(d.tipo==="offline"?"":"error"); servidorDetalle=d.txt;
+  pintarCola(); toast(d.txt, d.tipo!=="ok"); if(d.tipo==="ok") enviarCola();
+}
 async function pintarCola(){
   let n=0; try{ n=(await Cola.all()).length; }catch(e){}
   const el=$("#net"), on=navigator.onLine;
-  el.className="net "+(on?"on":"off")+(n?" pend":"");
-  el.querySelector(".t").textContent = (on?"En línea":"Sin señal") + (n?` · ${n} pendiente(s) de envío`:"") + (enviando?" · enviando…":"");
+  const caido = on && servidor==="error";
+  el.className="net "+(on?"on":"off")+(n?" pend":"")+(caido?" err":"");
+  el.title = caido ? (servidorDetalle||"Hay internet pero Google Apps Script no responde.")+" (toca para probar)" : "Toca para probar la conexión";
+  el.querySelector(".t").textContent = (caido?"⚠ Google no responde":on?"En línea":"Sin señal") + (n?` · ${n} pendiente(s) de envío`:"") + (enviando?" · enviando…":"");
   el.querySelector("button").style.display = n&&on&&!enviando ? "" : "none";
 }
 window.addEventListener("online",()=>{pintarCola();enviarCola()});
@@ -688,8 +740,13 @@ $("#form").addEventListener("submit",async e=>{
       if(!j.ok) throw new Error(j.error||"Error del servidor");
       showSuccess(data,"ok");
     }catch(err){
-      if(!esErrorDeRed(err)) throw err;
-      await encolar(payload); showSuccess(data,"offline");
+      if(!esErrorDeRed(err)){ // Google respondió con un error: se guarda igual y se muestra el detalle
+        await encolar(payload); servidor="error"; servidorDetalle="Detalle: "+err.message+"."; pintarCola(); showSuccess(data,"servidor"); return;
+      }
+      await encolar(payload);
+      const d = await diagnosticar();
+      if(d.tipo==="offline"||d.tipo==="red"){ showSuccess(data,"offline"); }
+      else { servidor="error"; servidorDetalle=d.txt; pintarCola(); showSuccess(data,"servidor"); }
     }
   }catch(err){
     toast("No se pudo enviar: "+err.message,true);
@@ -700,9 +757,10 @@ function showSuccess(d,demo){
   $("#summary").innerHTML = Object.entries(d).filter(([k])=>!k.startsWith("10.")).map(([k,v])=>`<div><b>${esc(/SUPERVISOR/.test(k)?"Supervisor":k.replace(/^\d+\.\s?/,"").replace(/ DE PETAR/,"").trim())}</b><span>${esc(k==="Marca temporal"?new Date(v).toLocaleString("es-PE"):v)}</span></div>`).join("")
     + `<div><b>Documentos</b><span>${files.length} archivo(s)</span></div>`;
   const msg = {ok:"La auditoría de PETAR se guardó correctamente en la nube.",
-    offline:"📴 Sin señal: el registro quedó GUARDADO EN EL TELÉFONO y se enviará solo apenas vuelva el internet. No borres los datos de la app.",
+    offline:"📴 Sin internet: el registro quedó GUARDADO EN EL TELÉFONO y se enviará solo apenas vuelva el internet. No borres los datos de la app.",
+    servidor:"⚠ NO es falta de señal. "+servidorDetalle+" El registro quedó guardado en este equipo y se enviará solo cuando Google responda.",
     demo:"Modo prueba: aún no hay URL de Apps Script configurada, no se envió a Google Sheets."}[demo];
-  $("#success p").textContent = msg; $("#success h2").textContent = demo==="offline" ? "¡Registro guardado!" : "¡Registro enviado!";
+  $("#success p").textContent = msg; $("#success h2").textContent = (demo==="offline"||demo==="servidor") ? "¡Registro guardado!" : "¡Registro enviado!";
   $("#form").style.display="none"; $("#success").style.display="block"; window.scrollTo({top:0,behavior:"smooth"});
 }
 function resetForm(keepCorreo){
