@@ -4,6 +4,14 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Auditoría y Calidad de PETAR</title>
+<link rel="manifest" href="manifest.json">
+<meta name="theme-color" content="#06121f">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="PETAR">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Archivo+Narrow:wght@500;700&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
 <style>
@@ -25,7 +33,12 @@ body{
 .progress{position:sticky;top:0;z-index:30;padding:10px 0;background:linear-gradient(var(--bg) 70%,transparent)}
 .bar{height:6px;border-radius:9px;background:var(--bg2);overflow:hidden;border:1px solid var(--line)}
 .bar i{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--cyan),var(--yellow));box-shadow:0 0 12px var(--cyan);transition:width .3s}
-.bar-txt{font-size:12px;color:var(--muted);margin-top:4px;text-align:right}
+.bar-txt{font-size:12px;color:var(--muted);margin-top:6px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
+.net{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:999px;border:1px solid var(--line);background:#071827;font-weight:600}
+.net i{width:8px;height:8px;border-radius:50%;background:var(--ok);box-shadow:0 0 8px var(--ok)}
+.net.off{border-color:var(--yellow);color:var(--yellow)}.net.off i{background:var(--yellow);box-shadow:0 0 8px var(--yellow)}
+.net.pend{border-color:var(--yellow);color:var(--yellow)}
+.net button{background:var(--yellow);color:#1a1400;border:0;border-radius:999px;padding:2px 9px;font-weight:700;font-size:11px;cursor:pointer;font-family:inherit}
 /* header */
 .hero{border-radius:22px;overflow:hidden;margin-top:6px;border:1px solid var(--line);
   background:linear-gradient(135deg,#0d2a44 0%,#072036 55%,#0a2a3a 100%);position:relative}
@@ -164,7 +177,7 @@ select{appearance:none;background-image:linear-gradient(45deg,transparent 50%,va
 </head>
 <body>
 <div class="wrap">
-  <div class="progress"><div class="bar"><i id="bar"></i></div><div class="bar-txt" id="barTxt">0 de 11 completadas</div></div>
+  <div class="progress"><div class="bar"><i id="bar"></i></div><div class="bar-txt"><span class="net on" id="net"><i></i><span class="t">En línea</span><button type="button" onclick="enviarCola(true)">Enviar ahora</button></span><span id="barTxt">0 de 11 completadas</span></div></div>
 
   <header class="hero">
     <div class="hero-top">
@@ -402,16 +415,23 @@ function Combo(el,{tipo,label,items,placeholder,addLabel}){
     const ok = await confirmar(`¿Agregar ${label.toLowerCase()} nueva?`, v,
       `Se agregará <b>una sola vez</b> y quedará <b>pendiente de aprobación</b>. Se enviará un correo a <b>${esc(CONFIG.CORREO_APROBACION)}</b>.`);
     if(!ok) return false;
+    const req = {accion:"agregar",tipo,valor:v,solicitante:$("#correo").value.trim().toLowerCase(),uid:nuevoUid()};
+    let sinRed = false;
     try{
       $("#overlay").classList.add("show");
-      const r = await api({accion:"agregar",tipo,valor:v,solicitante:$("#correo").value.trim().toLowerCase()});
+      if(CONFIG.SCRIPT_URL && !navigator.onLine) throw new TypeError("offline");
+      const r = await api(req);
       if(r.existe){ say(`${label} “${r.valor||v}” ya existe. No se puede agregar de nuevo.`,true); await cargarListas(); const e2=all.find(o=>keyOf(tipo,o.v)===keyOf(tipo,v)); if(e2)pick(e2.v); return false; }
       if(!r.ok) throw new Error(r.error||"Error del servidor");
       if(r.valor) v = r.valor; // el servidor puede renumerar la actividad
-    }catch(err){ say("No se pudo registrar: "+err.message,true); return false; }
+    }catch(err){
+      if(!esErrorDeRed(err)){ say("No se pudo registrar: "+err.message,true); return false; }
+      await encolar(req); sinRed = true; // sin señal: la solicitud se envía sola al volver la red
+    }
     finally{ $("#overlay").classList.remove("show"); }
     all.push({v,estado:"pendiente"}); guardarCache();
-    pick(v); say(`✓ Agregado “${v}”. Pendiente de aprobación por Seguridad.`); return true;
+    pick(v); say(sinRed ? `✓ Agregado “${v}” en el teléfono. Sin señal: la solicitud de aprobación se enviará al volver la red.`
+                        : `✓ Agregado “${v}”. Pendiente de aprobación por Seguridad.`); return true;
   }
   inp.addEventListener("focus",open);
   inp.addEventListener("input",()=>{if(value){value="";el.classList.remove("has-value");el.dispatchEvent(new Event("change",{bubbles:true}))}active=-1;open();render(inp.value)});
@@ -486,6 +506,64 @@ async function cargarListas(){
   }catch(e){ console.warn("No se pudo leer la lista compartida; se usa la guardada.",e); }
 }
 
+/* ===== MODO SIN SEÑAL: cola de envíos guardada en el teléfono (IndexedDB) =====
+   - Si no hay internet (o falla el envío), el registro se guarda en el teléfono.
+   - Apenas vuelve la señal (o al abrir la app con señal) se envía solo, en orden.
+   - Cada envío lleva un "uid" para que el servidor no lo duplique si se reintenta. */
+const Cola = (()=>{
+  let dbp=null;
+  const db=()=>dbp||(dbp=new Promise((res,rej)=>{const r=indexedDB.open("petar_offline",1);
+    r.onupgradeneeded=()=>r.result.createObjectStore("cola",{keyPath:"uid"});r.onsuccess=()=>res(r.result);r.onerror=()=>rej(r.error)}));
+  const tx=async(mode,fn)=>{const d=await db();return new Promise((res,rej)=>{const t=d.transaction("cola",mode);const s=t.objectStore("cola");const out=fn(s);
+    t.oncomplete=()=>res(out&&out.result!==undefined?out.result:undefined);t.onerror=()=>rej(t.error)})};
+  return {
+    add:item=>tx("readwrite",s=>s.put(item)),
+    del:uid=>tx("readwrite",s=>s.delete(uid)),
+    all:async()=>{const r=await tx("readonly",s=>s.getAll());return (r||[]).sort((a,b)=>a.creado-b.creado)}
+  };
+})();
+const nuevoUid=()=>(crypto.randomUUID?crypto.randomUUID():Date.now().toString(36)+Math.random().toString(36).slice(2));
+const esErrorDeRed=err=>!navigator.onLine||err instanceof TypeError;
+
+async function encolar(body){
+  body.uid = body.uid || nuevoUid();
+  await Cola.add({uid:body.uid,creado:Date.now(),intentos:0,body});
+  await pintarCola();
+}
+let enviando=false;
+async function enviarCola(manual){
+  if(enviando||!CONFIG.SCRIPT_URL) return;
+  if(!navigator.onLine){ if(manual) toast("Sigues sin señal. Se enviará solo cuando vuelva.",true); return; }
+  enviando=true; pintarCola();
+  let enviados=0;
+  try{
+    for(const it of await Cola.all()){
+      try{
+        const r = await api(it.body);
+        if(r.ok || r.existe || r.duplicado){ await Cola.del(it.uid); enviados++; }
+        else { it.intentos++; if(it.intentos>=5){await Cola.del(it.uid);toast("Un registro fue rechazado por el servidor: "+(r.error||""),true)} else await Cola.add(it); }
+      }catch(err){ break; } // sin red: se reintenta luego
+    }
+  }finally{ enviando=false; await pintarCola(); }
+  if(enviados){ toast(`✓ ${enviados} registro(s) pendiente(s) enviado(s) a la nube`); cargarListas(); }
+}
+async function pintarCola(){
+  let n=0; try{ n=(await Cola.all()).length; }catch(e){}
+  const el=$("#net"), on=navigator.onLine;
+  el.className="net "+(on?"on":"off")+(n?" pend":"");
+  el.querySelector(".t").textContent = (on?"En línea":"Sin señal") + (n?` · ${n} pendiente(s) de envío`:"") + (enviando?" · enviando…":"");
+  el.querySelector("button").style.display = n&&on&&!enviando ? "" : "none";
+}
+window.addEventListener("online",()=>{pintarCola();enviarCola()});
+window.addEventListener("offline",pintarCola);
+document.addEventListener("visibilitychange",()=>{if(!document.hidden)enviarCola()});
+setInterval(()=>enviarCola(),60000);
+
+/* App instalable: service worker para abrir el formulario sin internet */
+if("serviceWorker" in navigator && location.protocol.startsWith("http")){
+  navigator.serviceWorker.register("sw.js").catch(e=>console.warn("SW",e));
+}
+
 /* ===== construir campos ===== */
 const area = $("#area");
 AREAS.forEach(a=>area.insertAdjacentHTML("beforeend",`<option>${esc(a)}</option>`));
@@ -497,7 +575,7 @@ const cEmpresa = Combo($("#cEmpresa"),{tipo:"empresa",label:"EMPRESA",items:EMPR
 const cActividad = Combo($("#cActividad"),{tipo:"actividad",label:"ACTIVIDAD",items:ACTIVIDADES,placeholder:"Buscar actividad…",addLabel:"Agregar actividad nueva"});
 const cSupervisor = Combo($("#cSupervisor"),{tipo:"supervisor",label:"SUPERVISOR",items:SUPERVISORES,placeholder:"Buscar supervisor por nombre o apellido…",addLabel:"Agregar supervisor nuevo"});
 const combos = [cEmpresa,cActividad,cSupervisor];
-cargarListas();
+cargarListas(); pintarCola(); enviarCola();
 
 const fecha = $("#fecha");
 const hoy = () => {const d=new Date();d.setMinutes(d.getMinutes()-d.getTimezoneOffset());return d.toISOString().slice(0,10)};
@@ -567,7 +645,7 @@ $("#form").addEventListener("input",update); $("#form").addEventListener("change
 /* ===== datos en el ORDEN DE COLUMNAS de la hoja ===== */
 function collect(){
   return {
-    "Marca temporal": new Date().toLocaleString("es-PE"),
+    "Marca temporal": new Date().toISOString(), // hora real del registro, aunque se envíe luego
     "CORREO ELECTRONICO": $("#correo").value.trim().toLowerCase(),
     "2. UNIDAD MINERA": $("#unidad").value,
     "3. AREA": area.value==="Otros" ? "Otros: "+$("#areaOtro").value.trim() : area.value,
@@ -593,28 +671,38 @@ $("#form").addEventListener("submit",async e=>{
   try{
     const payload = {
       accion:"respuesta",
+      uid: nuevoUid(),
       respuesta:data,
       archivos: await Promise.all(files.map(fileToB64))
     };
-    if(CONFIG.SCRIPT_URL){
-      // text/plain evita el preflight CORS de Apps Script
-      const r = await fetch(CONFIG.SCRIPT_URL,{method:"POST",headers:{"Content-Type":"text/plain;charset=utf-8"},body:JSON.stringify(payload)});
-      const j = await r.json().catch(()=>({ok:r.ok}));
-      if(!j.ok) throw new Error(j.error||"Error del servidor");
-    } else {
+    if(!CONFIG.SCRIPT_URL){
       console.log("MODO PRUEBA (sin SCRIPT_URL). Payload:",payload);
       await new Promise(r=>setTimeout(r,700));
+      showSuccess(data,"demo"); return;
     }
-    showSuccess(data, !CONFIG.SCRIPT_URL);
+    // primero se envían los que quedaron pendientes, para respetar el orden
+    if(navigator.onLine) await enviarCola();
+    if(!navigator.onLine){ await encolar(payload); showSuccess(data,"offline"); return; }
+    try{
+      const j = await api(payload);
+      if(!j.ok) throw new Error(j.error||"Error del servidor");
+      showSuccess(data,"ok");
+    }catch(err){
+      if(!esErrorDeRed(err)) throw err;
+      await encolar(payload); showSuccess(data,"offline");
+    }
   }catch(err){
-    toast("No se pudo enviar: "+err.message+". Revisa tu conexión e intenta de nuevo.",true);
+    toast("No se pudo enviar: "+err.message,true);
   }finally{$("#btnSend").disabled=false;$("#overlay").classList.remove("show")}
 });
 
 function showSuccess(d,demo){
-  $("#summary").innerHTML = Object.entries(d).filter(([k])=>!k.startsWith("10.")).map(([k,v])=>`<div><b>${esc(/SUPERVISOR/.test(k)?"Supervisor":k.replace(/^\d+\.\s?/,"").replace(/ DE PETAR/,"").trim())}</b><span>${esc(v)}</span></div>`).join("")
+  $("#summary").innerHTML = Object.entries(d).filter(([k])=>!k.startsWith("10.")).map(([k,v])=>`<div><b>${esc(/SUPERVISOR/.test(k)?"Supervisor":k.replace(/^\d+\.\s?/,"").replace(/ DE PETAR/,"").trim())}</b><span>${esc(k==="Marca temporal"?new Date(v).toLocaleString("es-PE"):v)}</span></div>`).join("")
     + `<div><b>Documentos</b><span>${files.length} archivo(s)</span></div>`;
-  if(demo) $("#success p").textContent="Modo prueba: aún no hay URL de Apps Script configurada, no se envió a Google Sheets.";
+  const msg = {ok:"La auditoría de PETAR se guardó correctamente en la nube.",
+    offline:"📴 Sin señal: el registro quedó GUARDADO EN EL TELÉFONO y se enviará solo apenas vuelva el internet. No borres los datos de la app.",
+    demo:"Modo prueba: aún no hay URL de Apps Script configurada, no se envió a Google Sheets."}[demo];
+  $("#success p").textContent = msg; $("#success h2").textContent = demo==="offline" ? "¡Registro guardado!" : "¡Registro enviado!";
   $("#form").style.display="none"; $("#success").style.display="block"; window.scrollTo({top:0,behavior:"smooth"});
 }
 function resetForm(keepCorreo){
